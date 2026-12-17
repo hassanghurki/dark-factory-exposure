@@ -1,0 +1,631 @@
+"""Exposure Stage 1 HTTP service (Starlette + Uvicorn, single-worker linearizable)."""
+from __future__ import annotations
+
+import os
+from contextlib import asynccontextmanager
+from typing import Any
+
+from starlette.applications import Starlette
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
+
+from app.domain import Caller, ExposureState
+from app.planner import compute_plan
+from app.storage import (
+    PersistentStore,
+    build_export_document,
+    validate_import_document,
+)
+from app.strict_json import (
+    ApiError,
+    canonical_json,
+    parse_after_param,
+    parse_json_object,
+    parse_limit_param,
+    validate_advisory_body,
+    validate_change_body,
+    validate_exploited_body,
+    validate_idempotency_key,
+    validate_plan_body,
+    validate_release_body,
+    validate_reset_body,
+    validate_scan_body,
+    validate_token_body,
+)
+
+
+def create_app(data_dir: str | None = None, fsync: bool = True) -> Starlette:
+    resolved_dir = data_dir if data_dir is not None else os.environ.get("DATA_DIR", "/data")
+    store = PersistentStore(resolved_dir, fsync=fsync)
+
+    @asynccontextmanager
+    async def lifespan(_app: Starlette):
+        try:
+            yield
+        finally:
+            store.close()
+
+    # ---- Auth & Idempotency helpers --------------------------------------------------
+
+    def authenticate(request: Request) -> Caller:
+        auth_values = request.headers.getlist("authorization")
+        if len(auth_values) != 1:
+            raise ApiError(401, "unauthenticated", "missing or invalid Authorization header")
+        auth = auth_values[0]
+        if not auth.startswith("Bearer "):
+            raise ApiError(401, "unauthenticated", "Authorization must use Bearer token")
+        token = auth[7:]
+        if not token:
+            raise ApiError(401, "unauthenticated", "empty Bearer token")
+        caller = store.state.tokens.get(token)
+        if caller is None:
+            raise ApiError(401, "unauthenticated", "unknown token")
+        return caller
+
+    def require_role(caller: Caller, *roles: str) -> None:
+        if caller.kind != "role" or caller.id not in roles:
+            raise ApiError(403, "forbidden", "caller is not permitted to perform this action")
+
+    def require_team_or_ops(caller: Caller) -> None:
+        if not (caller.kind == "team" or (caller.kind == "role" and caller.id == "ops")):
+            raise ApiError(403, "forbidden", "caller is not permitted to read this resource")
+
+    def get_idempotency_key(request: Request) -> str:
+        vals = request.headers.getlist("idempotency-key")
+        if len(vals) != 1:
+            raise ApiError(422, "validation_failed", "missing or duplicate Idempotency-Key header")
+        return validate_idempotency_key(vals[0])
+
+    def check_idempotency_replay(
+        caller: Caller,
+        idem_key: str,
+        method: str,
+        path: str,
+        body_canon: str,
+    ) -> JSONResponse | None:
+        rec = store.state.lookup_idempotency(caller.key, idem_key)
+        if rec is None:
+            return None
+        if rec.method == method and rec.path == path and rec.body_canonical == body_canon:
+            return JSONResponse(rec.response, status_code=rec.status)
+        raise ApiError(
+            409,
+            "idempotency_key_reuse",
+            "Idempotency-Key was already used for a different request",
+        )
+
+    def make_idem_record(
+        caller: Caller,
+        idem_key: str,
+        method: str,
+        path: str,
+        body_canon: str,
+        status: int,
+        response: dict[str, Any],
+    ) -> dict[str, Any]:
+        return {
+            "caller_key": caller.key,
+            "key": idem_key,
+            "method": method,
+            "path": path,
+            "body_canonical": body_canon,
+            "status": status,
+            "response": response,
+        }
+
+    def persist_refusal(
+        caller: Caller,
+        idem_key: str,
+        method: str,
+        path: str,
+        body_canon: str,
+        err: ApiError,
+    ) -> JSONResponse:
+        body = err.to_body()
+        store.append_and_apply(
+            {
+                "op": "idem_only",
+                "idem": make_idem_record(
+                    caller, idem_key, method, path, body_canon, err.status, body
+                ),
+            }
+        )
+        return JSONResponse(body, status_code=err.status)
+
+    def check_stale_time(
+        day: int,
+        caller: Caller,
+        idem_key: str,
+        method: str,
+        path: str,
+        body_canon: str,
+    ) -> JSONResponse | None:
+        if day < store.state.highest_accepted_day:
+            return persist_refusal(
+                caller,
+                idem_key,
+                method,
+                path,
+                body_canon,
+                ApiError(
+                    409,
+                    "stale_time",
+                    f"day {day} is earlier than highest accepted day {store.state.highest_accepted_day}",
+                ),
+            )
+        return None
+
+    # ---- Health & Test endpoints -----------------------------------------------------
+
+    async def health(_request: Request) -> Response:
+        return JSONResponse({"status": "ok"}, status_code=200)
+
+    async def test_reset(request: Request) -> Response:
+        raw = await request.body()
+        parsed = parse_json_object(raw)
+        validated = validate_reset_body(parsed)
+        new_state = ExposureState.from_reset(validated)
+        store.replace_state(new_state)
+        return Response(status_code=204)
+
+    async def test_export(_request: Request) -> Response:
+        return JSONResponse(build_export_document(store.state), status_code=200)
+
+    async def test_import(request: Request) -> Response:
+        raw = await request.body()
+        parsed = parse_json_object(raw)
+        new_state = validate_import_document(parsed)
+        store.replace_state(new_state)
+        return Response(status_code=204)
+
+    # ---- Operational endpoints -------------------------------------------------------
+
+    async def post_tokens(request: Request) -> Response:
+        raw = await request.body()
+        # 1. Token
+        caller = authenticate(request)
+        # 2. Role
+        require_role(caller, "ops")
+        # 3. Path IDs (none)
+        # 4. Header & Body
+        idem_key = get_idempotency_key(request)
+        parsed = parse_json_object(raw)
+        validated = validate_token_body(parsed)
+        body_canon = canonical_json(validated)
+        path = request.url.path
+        # 5. Repeated key
+        replay = check_idempotency_replay(caller, idem_key, "POST", path, body_canon)
+        if replay is not None:
+            return replay
+        # 6. Stale time
+        stale = check_stale_time(validated["day"], caller, idem_key, "POST", path, body_canon)
+        if stale is not None:
+            return stale
+        # 7. State checks
+        if "team_id" in validated and validated["team_id"] not in store.state.teams:
+            return persist_refusal(
+                caller,
+                idem_key,
+                "POST",
+                path,
+                body_canon,
+                ApiError(404, "not_found", f"unknown team_id: {validated['team_id']!r}"),
+            )
+        if validated["token"] in store.state.seen_tokens:
+            return persist_refusal(
+                caller,
+                idem_key,
+                "POST",
+                path,
+                body_canon,
+                ApiError(409, "token_taken", "token is already held or was previously held"),
+            )
+
+        if "team_id" in validated:
+            resp_body = {"token": {"team_id": validated["team_id"], "day": validated["day"]}}
+        else:
+            resp_body = {"token": {"role": validated["role"], "day": validated["day"]}}
+
+        store.append_and_apply(
+            {
+                "op": "token",
+                "data": validated,
+                "idem": make_idem_record(caller, idem_key, "POST", path, body_canon, 200, resp_body),
+            }
+        )
+        return JSONResponse(resp_body, status_code=200)
+
+    async def post_releases(request: Request) -> Response:
+        raw = await request.body()
+        caller = authenticate(request)
+        require_role(caller, "feed")
+        idem_key = get_idempotency_key(request)
+        parsed = parse_json_object(raw)
+        validated = validate_release_body(parsed)
+        body_canon = canonical_json(validated)
+        path = request.url.path
+
+        replay = check_idempotency_replay(caller, idem_key, "POST", path, body_canon)
+        if replay is not None:
+            return replay
+        stale = check_stale_time(validated["day"], caller, idem_key, "POST", path, body_canon)
+        if stale is not None:
+            return stale
+
+        pkg = validated["package"]
+        ver = validated["version"]
+        if ver in store.state.releases.get(pkg, ()):
+            return persist_refusal(
+                caller,
+                idem_key,
+                "POST",
+                path,
+                body_canon,
+                ApiError(409, "already_released", f"{pkg} {ver} is already released"),
+            )
+
+        resp_body = {"release": {"package": pkg, "version": ver, "day": validated["day"]}}
+        store.append_and_apply(
+            {
+                "op": "release",
+                "data": validated,
+                "idem": make_idem_record(caller, idem_key, "POST", path, body_canon, 201, resp_body),
+            }
+        )
+        return JSONResponse(resp_body, status_code=201)
+
+    async def post_advisories(request: Request) -> Response:
+        raw = await request.body()
+        caller = authenticate(request)
+        require_role(caller, "feed")
+        idem_key = get_idempotency_key(request)
+        parsed = parse_json_object(raw)
+        validated = validate_advisory_body(parsed)
+        body_canon = canonical_json(validated)
+        path = request.url.path
+
+        replay = check_idempotency_replay(caller, idem_key, "POST", path, body_canon)
+        if replay is not None:
+            return replay
+        stale = check_stale_time(validated["day"], caller, idem_key, "POST", path, body_canon)
+        if stale is not None:
+            return stale
+
+        aid = validated["advisory_id"]
+        if aid in store.state.advisories:
+            return persist_refusal(
+                caller,
+                idem_key,
+                "POST",
+                path,
+                body_canon,
+                ApiError(409, "already_exists", f"advisory {aid!r} already exists"),
+            )
+
+        resp_body = {
+            "advisory": {
+                "advisory_id": aid,
+                "package": validated["package"],
+                "ranges": validated["ranges"],
+                "severity": validated["severity"],
+                "likelihood": validated["likelihood"],
+                "published_day": validated["day"],
+                "exploited_day": None,
+            }
+        }
+        store.append_and_apply(
+            {
+                "op": "advisory",
+                "data": validated,
+                "idem": make_idem_record(caller, idem_key, "POST", path, body_canon, 201, resp_body),
+            }
+        )
+        return JSONResponse(resp_body, status_code=201)
+
+    async def post_advisory_exploited(request: Request) -> Response:
+        raw = await request.body()
+        caller = authenticate(request)
+        require_role(caller, "feed")
+        aid = request.path_params["advisory_id"]
+        adv = store.state.advisories.get(aid)
+        if adv is None:
+            raise ApiError(404, "not_found", f"unknown advisory_id: {aid!r}")
+
+        idem_key = get_idempotency_key(request)
+        parsed = parse_json_object(raw)
+        validated = validate_exploited_body(parsed)
+        body_canon = canonical_json(validated)
+        path = request.url.path
+
+        replay = check_idempotency_replay(caller, idem_key, "POST", path, body_canon)
+        if replay is not None:
+            return replay
+        stale = check_stale_time(validated["day"], caller, idem_key, "POST", path, body_canon)
+        if stale is not None:
+            return stale
+
+        if adv.exploited_day is not None:
+            return persist_refusal(
+                caller,
+                idem_key,
+                "POST",
+                path,
+                body_canon,
+                ApiError(409, "already_exploited", f"advisory {aid!r} is already flagged exploited"),
+            )
+
+        adv_dict = adv.to_api_dict()
+        adv_dict["exploited_day"] = validated["day"]
+        resp_body = {"advisory": adv_dict}
+        store.append_and_apply(
+            {
+                "op": "exploited",
+                "data": {"advisory_id": aid, "day": validated["day"]},
+                "idem": make_idem_record(caller, idem_key, "POST", path, body_canon, 200, resp_body),
+            }
+        )
+        return JSONResponse(resp_body, status_code=200)
+
+    async def get_advisory(request: Request) -> Response:
+        caller = authenticate(request)
+        require_role(caller, "ops")
+        aid = request.path_params["advisory_id"]
+        adv = store.state.advisories.get(aid)
+        if adv is None:
+            raise ApiError(404, "not_found", f"unknown advisory_id: {aid!r}")
+        return JSONResponse({"advisory": adv.to_api_dict()}, status_code=200)
+
+    async def post_deployment_scan(request: Request) -> Response:
+        raw = await request.body()
+        caller = authenticate(request)
+        require_role(caller, "scanner")
+        did = request.path_params["deployment_id"]
+        dep = store.state.deployments.get(did)
+        if dep is None:
+            raise ApiError(404, "not_found", f"unknown deployment_id: {did!r}")
+
+        idem_key = get_idempotency_key(request)
+        parsed = parse_json_object(raw)
+        validated = validate_scan_body(parsed)
+        body_canon = canonical_json(validated)
+        path = request.url.path
+
+        replay = check_idempotency_replay(caller, idem_key, "POST", path, body_canon)
+        if replay is not None:
+            return replay
+        stale = check_stale_time(validated["day"], caller, idem_key, "POST", path, body_canon)
+        if stale is not None:
+            return stale
+
+        for item in validated["packages"]:
+            pkg = item["package"]
+            ver = item["version"]
+            if ver not in store.state.releases.get(pkg, ()):
+                return persist_refusal(
+                    caller,
+                    idem_key,
+                    "POST",
+                    path,
+                    body_canon,
+                    ApiError(409, "unknown_release", f"{pkg} {ver} has not been released"),
+                )
+
+        sorted_pkgs = sorted(validated["packages"], key=lambda x: x["package"])
+        resp_body = {
+            "deployment": {
+                "deployment_id": dep.deployment_id,
+                "team_id": dep.team_id,
+                "criticality": dep.criticality,
+                "windows": list(dep.windows),
+                "packages": sorted_pkgs,
+                "last_scan_day": validated["day"],
+            }
+        }
+        store.append_and_apply(
+            {
+                "op": "scan",
+                "data": {
+                    "deployment_id": did,
+                    "day": validated["day"],
+                    "packages": sorted_pkgs,
+                },
+                "idem": make_idem_record(caller, idem_key, "POST", path, body_canon, 200, resp_body),
+            }
+        )
+        return JSONResponse(resp_body, status_code=200)
+
+    async def get_deployment(request: Request) -> Response:
+        caller = authenticate(request)
+        require_team_or_ops(caller)
+        did = request.path_params["deployment_id"]
+        dep = store.state.deployments.get(did)
+        if dep is None or (caller.kind == "team" and dep.team_id != caller.id):
+            raise ApiError(404, "not_found", f"unknown deployment_id: {did!r}")
+        return JSONResponse({"deployment": dep.to_api_dict()}, status_code=200)
+
+    async def post_deployment_change(request: Request) -> Response:
+        raw = await request.body()
+        caller = authenticate(request)
+        require_role(caller, "ops")
+        did = request.path_params["deployment_id"]
+        dep = store.state.deployments.get(did)
+        if dep is None:
+            raise ApiError(404, "not_found", f"unknown deployment_id: {did!r}")
+
+        idem_key = get_idempotency_key(request)
+        parsed = parse_json_object(raw)
+        validated = validate_change_body(parsed)
+        body_canon = canonical_json(validated)
+        path = request.url.path
+
+        replay = check_idempotency_replay(caller, idem_key, "POST", path, body_canon)
+        if replay is not None:
+            return replay
+        stale = check_stale_time(validated["day"], caller, idem_key, "POST", path, body_canon)
+        if stale is not None:
+            return stale
+
+        new_crit = validated.get("criticality", dep.criticality)
+        new_wins = list(validated["windows"]) if "windows" in validated else list(dep.windows)
+        resp_body = {
+            "deployment": {
+                "deployment_id": dep.deployment_id,
+                "team_id": dep.team_id,
+                "criticality": new_crit,
+                "windows": new_wins,
+                "packages": [
+                    {"package": pkg, "version": dep.packages[pkg]}
+                    for pkg in sorted(dep.packages)
+                ],
+                "last_scan_day": dep.last_scan_day,
+            }
+        }
+        event_data: dict[str, Any] = {"deployment_id": did, "day": validated["day"]}
+        if "criticality" in validated:
+            event_data["criticality"] = validated["criticality"]
+        if "windows" in validated:
+            event_data["windows"] = validated["windows"]
+
+        store.append_and_apply(
+            {
+                "op": "change",
+                "data": event_data,
+                "idem": make_idem_record(caller, idem_key, "POST", path, body_canon, 200, resp_body),
+            }
+        )
+        return JSONResponse(resp_body, status_code=200)
+
+    async def get_exposures(request: Request) -> Response:
+        caller = authenticate(request)
+        require_team_or_ops(caller)
+
+        qp = request.query_params
+        dep_vals = qp.getlist("deployment_id")
+        if len(dep_vals) > 1:
+            raise ApiError(422, "validation_failed", "duplicate deployment_id query parameter")
+        dep_id: str | None = dep_vals[0] if dep_vals else None
+        if dep_id is not None:
+            dep = store.state.deployments.get(dep_id)
+            if dep is None or (caller.kind == "team" and dep.team_id != caller.id):
+                raise ApiError(404, "not_found", f"unknown deployment_id: {dep_id!r}")
+
+        limit_vals = qp.getlist("limit")
+        if len(limit_vals) > 1:
+            raise ApiError(422, "validation_failed", "duplicate limit query parameter")
+        limit = parse_limit_param(limit_vals[0] if limit_vals else None)
+
+        after_vals = qp.getlist("after")
+        if len(after_vals) > 1:
+            raise ApiError(422, "validation_failed", "duplicate after query parameter")
+        after = parse_after_param(after_vals[0] if after_vals else None)
+
+        exposures, has_more = store.state.list_exposures(caller, dep_id, limit, after)
+        return JSONResponse({"exposures": exposures, "has_more": has_more}, status_code=200)
+
+    async def post_plans(request: Request) -> Response:
+        raw = await request.body()
+        caller = authenticate(request)
+        require_role(caller, "ops")
+        idem_key = get_idempotency_key(request)
+        parsed = parse_json_object(raw)
+        validated = validate_plan_body(parsed)
+        body_canon = canonical_json(validated)
+        path = request.url.path
+
+        replay = check_idempotency_replay(caller, idem_key, "POST", path, body_canon)
+        if replay is not None:
+            return replay
+        stale = check_stale_time(validated["day"], caller, idem_key, "POST", path, body_canon)
+        if stale is not None:
+            return stale
+
+        day = validated["day"]
+        slots = validated["slots"]
+        if day in store.state.plans:
+            return persist_refusal(
+                caller,
+                idem_key,
+                "POST",
+                path,
+                body_canon,
+                ApiError(409, "already_planned", f"a plan already exists for day {day}"),
+            )
+
+        upgrades = compute_plan(store.state, day, slots)
+        resp_body = {"plan": {"day": day, "slots": slots, "upgrades": upgrades}}
+        store.append_and_apply(
+            {
+                "op": "plan",
+                "data": {"day": day, "slots": slots, "upgrades": upgrades},
+                "idem": make_idem_record(caller, idem_key, "POST", path, body_canon, 201, resp_body),
+            }
+        )
+        return JSONResponse(resp_body, status_code=201)
+
+    async def get_summary(request: Request) -> Response:
+        caller = authenticate(request)
+        require_role(caller, "ops")
+        return JSONResponse(store.state.summary(), status_code=200)
+
+    # ---- Exception handlers ----------------------------------------------------------
+
+    async def handle_api_error(_request: Request, exc: ApiError) -> Response:
+        return JSONResponse(exc.to_body(), status_code=exc.status)
+
+    async def handle_http_exception(_request: Request, exc: StarletteHTTPException) -> Response:
+        if exc.status_code == 404:
+            code = "not_found"
+            msg = "not found"
+        elif exc.status_code == 405:
+            code = "method_not_allowed"
+            msg = "method not allowed"
+        else:
+            code = "http_error"
+            msg = str(exc.detail)
+        return JSONResponse({"error": {"code": code, "message": msg}}, status_code=exc.status_code)
+
+    async def handle_unexpected_error(_request: Request, _exc: Exception) -> Response:
+        return JSONResponse(
+            {"error": {"code": "internal_error", "message": "internal server error"}},
+            status_code=500,
+        )
+
+    routes = [
+        Route("/health", health, methods=["GET"]),
+        Route("/_test/reset", test_reset, methods=["POST"]),
+        Route("/_test/export", test_export, methods=["GET"]),
+        Route("/_test/import", test_import, methods=["POST"]),
+        Route("/tokens", post_tokens, methods=["POST"]),
+        Route("/releases", post_releases, methods=["POST"]),
+        Route("/advisories", post_advisories, methods=["POST"]),
+        Route("/advisories/{advisory_id}/exploited", post_advisory_exploited, methods=["POST"]),
+        Route("/advisories/{advisory_id}", get_advisory, methods=["GET"]),
+        Route("/deployments/{deployment_id}/scans", post_deployment_scan, methods=["POST"]),
+        Route("/deployments/{deployment_id}/changes", post_deployment_change, methods=["POST"]),
+        Route("/deployments/{deployment_id}", get_deployment, methods=["GET"]),
+        Route("/exposures", get_exposures, methods=["GET"]),
+        Route("/plans", post_plans, methods=["POST"]),
+        Route("/summary", get_summary, methods=["GET"]),
+    ]
+
+    app = Starlette(
+        routes=routes,
+        lifespan=lifespan,
+        exception_handlers={
+            ApiError: handle_api_error,
+            StarletteHTTPException: handle_http_exception,
+            Exception: handle_unexpected_error,
+        },
+    )
+    app.router.redirect_slashes = False
+    app.state.store = store
+    return app
+
+
+def app_factory() -> Starlette:
+    return create_app()
+
+
+app = create_app() if os.environ.get("EXPOSURE_NO_AUTO_APP") != "1" else None
