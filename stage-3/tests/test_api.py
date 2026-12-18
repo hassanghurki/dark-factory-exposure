@@ -1442,3 +1442,155 @@ def test_stage2_upgrade_import_and_sigkill_history(container_service, client: ht
         assert d1_5["last_scan_day"] == 4
         d1_7 = c2.get("/deployments/d1", params={"as_of": 7}, headers=hdr("s2-ops")).json()["deployment"]
         assert d1_7["last_scan_day"] == 7
+
+
+# ---- 13. Stage 3: Phase 6 Rule 4 UNSAT diamond latency & paid-atom exactness ---------
+
+
+def test_stage3_rule4_unsat_diamond_latency_and_exactness(client: httpx.Client) -> None:
+    # 1. Exact 6x10 UNSAT diamond repro: p0 -> p1 -> p2 -> (q, r) with q needing s in [2.0.0, 3.0.0)
+    #    and r needing s >= 3.0.0, 10 releases per package, slots=10. Must finish far under 1s.
+    do_reset(client)
+    k = 0
+
+    def post_rel(pkg: str, ver: str, reqs: list[dict[str, Any]], day: int = 0) -> None:
+        nonlocal k
+        k += 1
+        resp = client.post(
+            "/releases",
+            json={"ecosystem": "wren", "package": pkg, "version": ver, "day": day, "requires": reqs},
+            headers=hdr("tok-feed", f"r4-rel-{k}"),
+        )
+        assert resp.status_code == 201, resp.text
+
+    for p in ("p0", "p1", "p2", "q", "r", "s"):
+        post_rel(p, "1.0.0", [])
+    for i in range(10):
+        post_rel("s", f"2.{i}.0", [])
+        post_rel("s", f"3.{i}.0", [])
+        post_rel("q", f"2.{i}.0", [{"package": "s", "range": {"introduced": "2.0.0", "fixed": "3.0.0"}}])
+        post_rel("r", f"2.{i}.0", [{"package": "s", "range": {"introduced": "3.0.0", "fixed": None}}])
+        post_rel(
+            "p2",
+            f"2.{i}.0",
+            [
+                {"package": "q", "range": {"introduced": "2.0.0", "fixed": None}},
+                {"package": "r", "range": {"introduced": "2.0.0", "fixed": None}},
+            ],
+        )
+        post_rel("p1", f"2.{i}.0", [{"package": "p2", "range": {"introduced": "2.0.0", "fixed": None}}])
+        post_rel("p0", f"2.{i}.0", [{"package": "p1", "range": {"introduced": "2.0.0", "fixed": None}}])
+
+    assert client.post(
+        "/advisories",
+        json={
+            "advisory_id": "A-diamond",
+            "ecosystem": "wren",
+            "package": "p0",
+            "ranges": [{"introduced": None, "fixed": "2.0.0"}],
+            "severity": 90,
+            "likelihood": 500,
+            "day": 0,
+        },
+        headers=hdr("tok-feed", "r4-adv-diamond"),
+    ).status_code == 201
+    assert client.post(
+        "/deployments/d2/scans",
+        json={
+            "day": 0,
+            "packages": [
+                {"ecosystem": "wren", "package": p, "version": "1.0.0"}
+                for p in ("p0", "p1", "p2", "q", "r", "s")
+            ],
+        },
+        headers=hdr("tok-scanner", "r4-scan-diamond"),
+    ).status_code == 200
+
+    t0 = time.perf_counter()
+    p_unsat = client.post("/plans", json={"day": 0, "slots": 10}, headers=hdr("tok-ops", "r4-plan-unsat"))
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert p_unsat.status_code == 201
+    assert elapsed_ms < 500.0, f"6x10 UNSAT diamond took {elapsed_ms:.1f}ms (expected < 500ms)"
+    unsat_pkgs = {u["package"] for u in p_unsat.json()["plan"]["upgrades"]}
+    assert "p0" not in unsat_pkgs
+
+    # 2. Add a single compatible r release (2.10.0 requiring s >= 2.5.0) -> 6-pkg bundle becomes SAT
+    #    and Phase 6 MUST find and return the complete Rule-3-valid 6-package closing bundle.
+    post_rel("r", "2.10.0", [{"package": "s", "range": {"introduced": "2.5.0", "fixed": None}}], day=1)
+    t1 = time.perf_counter()
+    p_sat = client.post("/plans", json={"day": 1, "slots": 10}, headers=hdr("tok-ops", "r4-plan-sat"))
+    sat_ms = (time.perf_counter() - t1) * 1000.0
+    assert p_sat.status_code == 201
+    assert sat_ms < 500.0, f"6x10 SAT diamond took {sat_ms:.1f}ms (expected < 500ms)"
+    sat_upgs = {u["package"]: u["version"] for u in p_sat.json()["plan"]["upgrades"]}
+    assert set(sat_upgs.keys()) == {"p0", "p1", "p2", "q", "r", "s"}
+    assert sat_upgs["r"] == "2.10.0"
+    assert sat_upgs["s"].startswith("2.") and int(sat_upgs["s"].split(".")[1]) >= 5
+
+    # 3. Tight-budget paid-shared-atom reuse in Phase 6 (6-pkg chain):
+    #    lib 2.0.0 (clean) is paid by d2; lib 2.1.0 (vulnerable) is the newest Rule-3 eq-class leader.
+    #    With slots=6 (1 for lib 2.0.0 + 5 remaining), d3's 6-pkg chain p0..p4->lib MUST reuse paid lib 2.0.0!
+    do_reset(client)
+    k = 0
+    for p in ("p0", "p1", "p2", "p3", "p4", "lib"):
+        post_rel(p, "1.0.0", [])
+    post_rel("lib", "2.0.0", [])
+    post_rel("lib", "2.1.0", [])
+    post_rel("p4", "2.0.0", [{"package": "lib", "range": {"introduced": "2.0.0", "fixed": None}}])
+    post_rel("p3", "2.0.0", [{"package": "p4", "range": {"introduced": "2.0.0", "fixed": None}}])
+    post_rel("p2", "2.0.0", [{"package": "p3", "range": {"introduced": "2.0.0", "fixed": None}}])
+    post_rel("p1", "2.0.0", [{"package": "p2", "range": {"introduced": "2.0.0", "fixed": None}}])
+    post_rel("p0", "2.0.0", [{"package": "p1", "range": {"introduced": "2.0.0", "fixed": None}}])
+
+    for aid, pkg, rng, sev in [
+        ("A-lib-old", "lib", {"introduced": None, "fixed": "2.0.0"}, 95),
+        ("A-lib-new", "lib", {"introduced": "2.1.0", "fixed": None}, 95),
+        ("A-p0-chain", "p0", {"introduced": None, "fixed": "2.0.0"}, 50),
+    ]:
+        assert client.post(
+            "/advisories",
+            json={
+                "advisory_id": aid,
+                "ecosystem": "wren",
+                "package": pkg,
+                "ranges": [rng],
+                "severity": sev,
+                "likelihood": 500,
+                "day": 0,
+            },
+            headers=hdr("tok-feed", f"r4-adv-{aid}"),
+        ).status_code == 201
+
+    assert client.post(
+        "/deployments/d2/scans",
+        json={"day": 0, "packages": [{"ecosystem": "wren", "package": "lib", "version": "1.0.0"}]},
+        headers=hdr("tok-scanner", "r4-scan-d2"),
+    ).status_code == 200
+    assert client.post(
+        "/deployments/d3/scans",
+        json={
+            "day": 0,
+            "packages": [
+                {"ecosystem": "wren", "package": p, "version": "1.0.0"}
+                for p in ("p0", "p1", "p2", "p3", "p4", "lib")
+            ],
+        },
+        headers=hdr("tok-scanner", "r4-scan-d3"),
+    ).status_code == 200
+
+    p_tight = client.post("/plans", json={"day": 0, "slots": 6}, headers=hdr("tok-ops", "r4-plan-tight"))
+    assert p_tight.status_code == 201
+    d3_upgs = {
+        u["package"]: u["version"]
+        for u in p_tight.json()["plan"]["upgrades"]
+        if u["deployment_id"] == "d3"
+    }
+    assert d3_upgs == {
+        "p0": "2.0.0",
+        "p1": "2.0.0",
+        "p2": "2.0.0",
+        "p3": "2.0.0",
+        "p4": "2.0.0",
+        "lib": "2.0.0",
+    }
+

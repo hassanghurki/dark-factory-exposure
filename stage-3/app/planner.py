@@ -361,12 +361,18 @@ def _build_global_dep_indices(
     dict[PkgKey, tuple[PkgKey, ...]],
     dict[PkgKey, tuple[PkgKey, ...]],
     dict[PkgKey, list[tuple[tuple, str]]],
+    dict[PkgKey, list[tuple[tuple, str]]],
+    dict[PkgKey, dict[tuple, tuple]],
 ]:
     """Precompute global dependency graph and per-package equivalence-class leaders once per plan.
 
-    Returns `(pkg_neighbors, pkg_rev_holders, pkg_dedup_valid)` where `pkg_dedup_valid[pk]`
-    contains valid non-yanked releases sorted newest-first, deduplicated to the newest release
-    per `(incoming_requirement_satisfaction_mask, outgoing_requires, advisory_mask)` class.
+    Returns `(pkg_neighbors, pkg_rev_holders, pkg_dedup_valid, pkg_rule3_dedup, pkg_r3_key)` where:
+    - `pkg_dedup_valid[pk]` contains valid non-yanked releases sorted newest-first, deduplicated
+      to the newest release per `(incoming_requirement_satisfaction_mask, outgoing_requires, advisory_mask)` class.
+    - `pkg_rule3_dedup[pk]` contains valid non-yanked releases sorted newest-first, deduplicated
+      to the newest release per `(incoming_requirement_satisfaction_mask, outgoing_requires)` class
+      (exact for Rule 3 requirement feasibility regardless of advisories).
+    - `pkg_r3_key[pk][cv]` maps each leader `cv` in `pkg_dedup_valid[pk]` to its `(inc_mask, own_reqs)` key.
     """
     nb_sets: dict[PkgKey, set[PkgKey]] = {}
     rev_sets: dict[PkgKey, set[PkgKey]] = {}
@@ -404,17 +410,24 @@ def _build_global_dep_indices(
     pkg_rev_holders = {pk: tuple(sorted(s)) for pk, s in rev_sets.items()}
 
     pkg_dedup_valid: dict[PkgKey, list[tuple[tuple, str]]] = {}
+    pkg_rule3_dedup: dict[PkgKey, list[tuple[tuple, str]]] = {}
+    pkg_r3_key: dict[PkgKey, dict[tuple, tuple]] = {}
     releases = state.releases
     for pk in state.releases:
         valid_asc = _get_valid_releases(state, pk, valid_rel_cache)
         if not valid_asc:
             pkg_dedup_valid[pk] = []
+            pkg_rule3_dedup[pk] = []
+            pkg_r3_key[pk] = {}
             continue
         inc_set = incoming_sets.get(pk)
         inc_ranges = tuple(inc_set) if inc_set else ()
         pkg_rels = releases[pk]
         seen_eq: set[tuple] = set()
+        seen_r3: set[tuple] = set()
         leaders_desc: list[tuple[tuple, str]] = []
+        r3_leaders_desc: list[tuple[tuple, str]] = []
+        r3_key_by_ver: dict[tuple, tuple] = {}
         for cv, cs in reversed(valid_asc):
             inc_mask = 0
             if inc_ranges:
@@ -425,14 +438,21 @@ def _build_global_dep_indices(
                     bit <<= 1
             rec = pkg_rels.get(cv)
             own_reqs = rec.requires if rec is not None else ()
+            r3_key = (inc_mask, own_reqs)
+            if r3_key not in seen_r3:
+                seen_r3.add(r3_key)
+                r3_leaders_desc.append((cv, cs))
             adv_mask = _get_pkg_adv_mask(state, pk, cv, adv_mask_cache)
             eq_key = (inc_mask, own_reqs, adv_mask)
             if eq_key not in seen_eq:
                 seen_eq.add(eq_key)
                 leaders_desc.append((cv, cs))
+                r3_key_by_ver[cv] = r3_key
         pkg_dedup_valid[pk] = leaders_desc
+        pkg_rule3_dedup[pk] = r3_leaders_desc
+        pkg_r3_key[pk] = r3_key_by_ver
 
-    return pkg_neighbors, pkg_rev_holders, pkg_dedup_valid
+    return pkg_neighbors, pkg_rev_holders, pkg_dedup_valid, pkg_rule3_dedup, pkg_r3_key
 
 
 def _newer_dedup_desc(
@@ -665,17 +685,36 @@ def _exact_rule4_closing_bundle(
     target_pk: PkgKey,
     target_closers: list[tuple[tuple, str]],
     valid_rel_cache: dict[PkgKey, list[tuple[tuple, str]]],
+    pkg_dedup_valid: dict[PkgKey, list[tuple[tuple, str]]] | None = None,
+    pkg_rev_holders: dict[PkgKey, tuple[PkgKey, ...]] | None = None,
+    paid_by_pkg: dict[PkgKey, list[tuple[tuple, str]]] | None = None,
 ) -> UpgradeMap | None:
     """Exact Stage 3 Rule 4 repair search matching `world_3.World.closing()` semantics.
 
     Finds a set of extra upgrades `chosen` on one deployment (disjoint from `existing_eco_upgrades`)
     moving `target_pk` to one of `target_closers` such that `existing_eco_upgrades | chosen`
     has no broken requirement AND incremental slot cost <= `remaining_slots`.
+
+    Branches per package only over newer `pkg_dedup_valid[pk]` union newer already-paid
+    shared atoms (`paid_shared_atoms`), which is 100% exact for Rule 4 feasibility & slot cost.
     """
     if target_pk in existing_eco_upgrades or target_pk not in eco_running:
         return None
 
     is_plain = eco == "plain"
+
+    if not is_plain and paid_by_pkg is None and paid_shared_atoms:
+        built_paid: dict[PkgKey, list[tuple[tuple, str]]] = {}
+        for a_eco, a_pkg, a_vk in paid_shared_atoms:
+            if a_eco != eco:
+                continue
+            apk = (a_eco, a_pkg)
+            rec = state.releases.get(apk, {}).get(a_vk)
+            if rec is not None and rec.yanked_day is None:
+                built_paid.setdefault(apk, []).append((a_vk, rec.version_str))
+        for lst in built_paid.values():
+            lst.sort(key=lambda x: x[0], reverse=True)
+        paid_by_pkg = built_paid
 
     def extra_cost(chosen: UpgradeMap) -> int:
         if is_plain:
@@ -686,6 +725,34 @@ def _exact_rule4_closing_bundle(
                 new_atoms += 1
         return new_atoms
 
+    def pkg_candidates(
+        pk: PkgKey, cur_vk: tuple, paid_only: bool
+    ) -> list[tuple[tuple, str]]:
+        out: list[tuple[tuple, str]] = []
+        seen_vks: set[tuple] = set()
+        if not is_plain and paid_by_pkg is not None:
+            paid_list = paid_by_pkg.get(pk)
+            if paid_list:
+                for pv, ps in paid_list:
+                    if pv <= cur_vk:
+                        break
+                    out.append((pv, ps))
+                    seen_vks.add(pv)
+        if paid_only:
+            return out
+        if pkg_dedup_valid is not None:
+            for dv, ds in pkg_dedup_valid.get(pk, ()):
+                if dv <= cur_vk:
+                    break
+                if dv not in seen_vks:
+                    out.append((dv, ds))
+        else:
+            newer = _newer_valid_releases(state, pk, cur_vk, valid_rel_cache)
+            for dv, ds in reversed(newer):
+                if dv not in seen_vks:
+                    out.append((dv, ds))
+        return out
+
     seen: set[frozenset[tuple[PkgKey, tuple]]] = set()
 
     def search(chosen: UpgradeMap) -> UpgradeMap | None:
@@ -693,14 +760,24 @@ def _exact_rule4_closing_bundle(
         if sig in seen:
             return None
         seen.add(sig)
-        if extra_cost(chosen) > remaining_slots:
+        cur_cost = extra_cost(chosen)
+        if cur_cost > remaining_slots:
             return None
 
         merged = dict(existing_eco_upgrades)
         merged.update(chosen)
-        problem = _first_broken_requirement(state, eco, eco_running, merged)
+        problem = _first_broken_requirement(
+            state, eco, eco_running, merged, pkg_rev_holders
+        )
         if problem is None:
             return chosen
+
+        if cur_cost == remaining_slots:
+            if is_plain:
+                return None
+            paid_only = True
+        else:
+            paid_only = False
 
         holder_pk, _, dep_pk, wanted, _ = problem
         options: list[tuple[PkgKey, tuple, str]] = []
@@ -710,8 +787,7 @@ def _exact_rule4_closing_bundle(
             and dep_pk not in existing_eco_upgrades
             and dep_pk in eco_running
         ):
-            newer_d = _newer_valid_releases(state, dep_pk, eco_running[dep_pk], valid_rel_cache)
-            for dv, ds in reversed(newer_d):
+            for dv, ds in pkg_candidates(dep_pk, eco_running[dep_pk], paid_only):
                 if wanted.contains(dv) and _release_reqs_feasible(
                     state,
                     eco,
@@ -721,6 +797,7 @@ def _exact_rule4_closing_bundle(
                     chosen,
                     existing_eco_upgrades,
                     valid_rel_cache,
+                    pkg_dedup_valid,
                 ):
                     options.append((dep_pk, dv, ds))
 
@@ -729,10 +806,7 @@ def _exact_rule4_closing_bundle(
             and holder_pk not in existing_eco_upgrades
             and holder_pk in eco_running
         ):
-            newer_h = _newer_valid_releases(
-                state, holder_pk, eco_running[holder_pk], valid_rel_cache
-            )
-            for hv, hs in reversed(newer_h):
+            for hv, hs in pkg_candidates(holder_pk, eco_running[holder_pk], paid_only):
                 if _release_reqs_feasible(
                     state,
                     eco,
@@ -742,6 +816,7 @@ def _exact_rule4_closing_bundle(
                     chosen,
                     existing_eco_upgrades,
                     valid_rel_cache,
+                    pkg_dedup_valid,
                 ):
                     options.append((holder_pk, hv, hs))
 
@@ -753,7 +828,7 @@ def _exact_rule4_closing_bundle(
                 return found
         return None
 
-    for tv, ts in reversed(target_closers):
+    for tv, ts in target_closers:
         found = search({target_pk: (tv, ts)})
         if found is not None:
             return found
@@ -1200,6 +1275,7 @@ def _can_commit_bundle_on_dep(
     eco_running: dict[PkgKey, tuple],
     existing_eco_upgrades: UpgradeMap,
     atoms: tuple[tuple[str, str, tuple, str], ...],
+    pkg_rev_holders: dict[PkgKey, tuple[PkgKey, ...]] | None = None,
 ) -> UpgradeMap | None:
     """Return merged eco upgrades if `atoms` can cleanly join `existing_eco_upgrades`, else None."""
     merged = dict(existing_eco_upgrades)
@@ -1218,7 +1294,7 @@ def _can_commit_bundle_on_dep(
         added_any = True
     if not added_any:
         return None
-    if _first_broken_requirement(state, eco, eco_running, merged) is not None:
+    if _first_broken_requirement(state, eco, eco_running, merged, pkg_rev_holders) is not None:
         return None
     return merged
 
@@ -1241,6 +1317,7 @@ def _piggyback_paid_shared_atoms(
     zero_h: list[float],
     zero_h1: list[float],
     piggyback_clean_non_exposed: bool,
+    pkg_rev_holders: dict[PkgKey, tuple[PkgKey, ...]] | None = None,
 ) -> None:
     """Apply zero-extra-slot shared-ecosystem upgrades onto already-paid shared atoms.
 
@@ -1329,7 +1406,7 @@ def _piggyback_paid_shared_atoms(
             if len(applicable) >= 2:
                 merged_all = dict(existing)
                 merged_all.update(applicable)
-                if _first_broken_requirement(state, eco, eco_run, merged_all) is None:
+                if _first_broken_requirement(state, eco, eco_run, merged_all, pkg_rev_holders) is None:
                     dep_upgrades[did][eco] = merged_all
                     continue
 
@@ -1343,7 +1420,7 @@ def _piggyback_paid_shared_atoms(
                         continue
                     trial = dict(cur)
                     trial[pk] = applicable[pk]
-                    if _first_broken_requirement(state, eco, eco_run, trial) is None:
+                    if _first_broken_requirement(state, eco, eco_run, trial, pkg_rev_holders) is None:
                         cur = trial
                         changed = True
             if len(cur) > len(existing):
@@ -1359,6 +1436,7 @@ def _select_proactive_upgrades(
     paid_shared_atoms_map: dict[SharedAtom, str],
     valid_rel_cache: dict[PkgKey, list[tuple[tuple, str]]],
     config: PlannerConfig,
+    pkg_rev_holders: dict[PkgKey, tuple[PkgKey, ...]] | None = None,
 ) -> int:
     """Fill spare slots with dependency-safe proactive freshness upgrades.
 
@@ -1418,7 +1496,7 @@ def _select_proactive_upgrades(
                 # Must pass Rule 3 standalone with existing upgrades on this deployment
                 trial = dict(existing)
                 trial[pk] = (target_ver, target_str)
-                if _first_broken_requirement(state, eco, eco_run, trial) is not None:
+                if _first_broken_requirement(state, eco, eco_run, trial, pkg_rev_holders) is not None:
                     continue
 
                 pop = pkg_install_counts.get(pk, 1)
@@ -1459,7 +1537,7 @@ def _select_proactive_upgrades(
                 continue
             trial = dict(existing)
             trial[pk] = (t_vk, t_vs)
-            if _first_broken_requirement(state, eco, eco_run, trial) is not None:
+            if _first_broken_requirement(state, eco, eco_run, trial, pkg_rev_holders) is not None:
                 continue
             dep_upgrades[did][eco] = trial
             any_added = True
@@ -1500,9 +1578,13 @@ def compute_plan(
     zero_h1 = [0.0] * (horizon + 1)
 
     # Precompute global dependency graph, reverse-holder index, and equivalence-class leaders ONCE
-    pkg_neighbors, pkg_rev_holders, pkg_dedup_valid = _build_global_dep_indices(
-        state, valid_rel_cache, adv_mask_cache
-    )
+    (
+        pkg_neighbors,
+        pkg_rev_holders,
+        pkg_dedup_valid,
+        pkg_rule3_dedup,
+        pkg_r3_key,
+    ) = _build_global_dep_indices(state, valid_rel_cache, adv_mask_cache)
 
     # Precompute freeze-aware deployment availability & per-ecosystem running packages
     in_window_deps: list[str] = []
@@ -1824,7 +1906,9 @@ def compute_plan(
             eco = item.upgrades[0][0]
             eco_run = dep_eco_running[did][eco]
             existing = dep_upgrades[did].get(eco, {})
-            merged = _can_commit_bundle_on_dep(state, eco, eco_run, existing, item.upgrades)
+            merged = _can_commit_bundle_on_dep(
+                state, eco, eco_run, existing, item.upgrades, pkg_rev_holders
+            )
             if merged is None:
                 return False
             extra = len(merged) - len(existing)
@@ -1846,7 +1930,9 @@ def compute_plan(
                 did = fam.members[m_idx].deployment_id
                 eco_run = dep_eco_running[did][eco]
                 existing = dep_upgrades[did].get(eco, {})
-                merged = _can_commit_bundle_on_dep(state, eco, eco_run, existing, fam.atoms)
+                merged = _can_commit_bundle_on_dep(
+                    state, eco, eco_run, existing, fam.atoms, pkg_rev_holders
+                )
                 if merged is not None:
                     staged.append((did, merged))
             if not staged:
@@ -1917,6 +2003,7 @@ def compute_plan(
         zero_h=zero_h,
         zero_h1=zero_h1,
         piggyback_clean_non_exposed=config.piggyback_clean_non_exposed,
+        pkg_rev_holders=pkg_rev_holders,
     )
 
     # Phase 6: Exact Rule 4 completion pass (guaranteed 0 Rule 4 violations)
@@ -1946,6 +2033,11 @@ def compute_plan(
         while used_slots < slots and rule4_changed:
             rule4_changed = False
             paid_atoms_set = set(paid_shared_atoms_map.keys())
+            paid_by_pkg: dict[PkgKey, list[tuple[tuple, str]]] = {}
+            for (a_eco, a_pkg, a_vk), a_vs in paid_shared_atoms_map.items():
+                paid_by_pkg.setdefault((a_eco, a_pkg), []).append((a_vk, a_vs))
+            for lst in paid_by_pkg.values():
+                lst.sort(key=lambda x: x[0], reverse=True)
             new_paid_added = False
 
             for _, did, eco, pkg, adv_ids in open_triples:
@@ -1959,11 +2051,10 @@ def compute_plan(
                 if not eco_run or pk not in eco_run:
                     continue
                 running_ver = eco_run[pk]
-                newer = _newer_valid_releases(state, pk, running_ver, valid_rel_cache)
-                if not newer:
-                    continue
 
-                # Closers for any open advisory on (did, pk)
+                # Closers for any open advisory on (did, pk):
+                # Paid shared atoms (0 extra slots, newest-first) union unpaid deduped closers
+                # (1 best closer per Rule-3 (inc_mask, own_reqs) class, cleanest/newest first).
                 pkg_adv_ids = state.advisories_by_package.get(pk, ())
                 open_set = set(adv_ids)
                 open_mask = 0
@@ -1972,11 +2063,40 @@ def compute_plan(
                     if aid in open_set:
                         open_mask |= bit
                     bit <<= 1
-                closers = [
-                    (cv, cs)
-                    for cv, cs in newer
-                    if (_get_pkg_adv_mask(state, pk, cv, adv_mask_cache) & open_mask) != open_mask
-                ]
+
+                closers: list[tuple[tuple, str]] = []
+                seen_vks: set[tuple] = set()
+                if eco != "plain":
+                    for pv, ps in paid_by_pkg.get(pk, ()):
+                        if pv <= running_ver:
+                            break
+                        if (_get_pkg_adv_mask(state, pk, pv, adv_mask_cache) & open_mask) != open_mask:
+                            closers.append((pv, ps))
+                            seen_vks.add(pv)
+
+                r3_keys_pk = pkg_r3_key.get(pk, {})
+                best_unpaid_by_r3: dict[tuple, tuple[int, int, tuple, str]] = {}
+                for cv, cs in pkg_dedup_valid.get(pk, ()):
+                    if cv <= running_ver:
+                        break
+                    if cv in seen_vks:
+                        continue
+                    c_mask = _get_pkg_adv_mask(state, pk, cv, adv_mask_cache)
+                    if (c_mask & open_mask) == open_mask:
+                        continue
+                    rem_open = (c_mask & open_mask).bit_count()
+                    rem_all = c_mask.bit_count()
+                    r3_k = r3_keys_pk[cv]
+                    prev_best = best_unpaid_by_r3.get(r3_k)
+                    if prev_best is None or (rem_open, rem_all) < (prev_best[0], prev_best[1]):
+                        best_unpaid_by_r3[r3_k] = (rem_open, rem_all, cv, cs)
+                if best_unpaid_by_r3:
+                    for _, _, cv, cs in sorted(
+                        best_unpaid_by_r3.values(),
+                        key=lambda x: (x[0], x[1]),
+                    ):
+                        closers.append((cv, cs))
+
                 if not closers:
                     continue
 
@@ -1990,6 +2110,9 @@ def compute_plan(
                     target_pk=pk,
                     target_closers=closers,
                     valid_rel_cache=valid_rel_cache,
+                    pkg_dedup_valid=pkg_rule3_dedup,
+                    pkg_rev_holders=pkg_rev_holders,
+                    paid_by_pkg=paid_by_pkg,
                 )
                 if found is None:
                     continue
@@ -2006,6 +2129,9 @@ def compute_plan(
                         if atom not in paid_atoms_set:
                             paid_atoms_set.add(atom)
                             paid_shared_atoms_map[atom] = f_vs
+                            p_list = paid_by_pkg.setdefault(f_pk, [])
+                            p_list.append((f_vk, f_vs))
+                            p_list.sort(key=lambda x: x[0], reverse=True)
                             used_slots += 1
                             new_paid_added = True
                 rule4_changed = True
@@ -2029,6 +2155,7 @@ def compute_plan(
                     zero_h=zero_h,
                     zero_h1=zero_h1,
                     piggyback_clean_non_exposed=config.piggyback_clean_non_exposed,
+                    pkg_rev_holders=pkg_rev_holders,
                 )
 
     # Phase 7: Dependency-safe proactive spare-slot freshness upgrades
@@ -2042,6 +2169,7 @@ def compute_plan(
             paid_shared_atoms_map=paid_shared_atoms_map,
             valid_rel_cache=valid_rel_cache,
             config=config,
+            pkg_rev_holders=pkg_rev_holders,
         )
 
     # Flatten and sort deterministically
